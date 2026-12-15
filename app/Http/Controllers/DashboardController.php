@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\Investor;
 use App\Models\Receipt;
+use App\Models\Withdrawal;
 use App\Services\InvestmentLedger;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -32,6 +33,55 @@ class DashboardController extends Controller
             $person->sisa_investasi = $balance['pokok'];
         });
 
+        $projectId = session('active_project_id');
+        $latestSchedules = Receipt::query()->where('project_id', $projectId)->where('jenis_transaksi', 'investor')
+            ->whereNotNull('kode')->orderBy('tanggal_transaksi')->orderBy('id')->get()
+            ->keyBy(fn (Receipt $receipt) => $receipt->investor_id . ':' . $receipt->kode);
+        $paidInterest = Withdrawal::query()->where('project_id', $projectId)->where('jenis_transaksi', 'investor')
+            ->where('jenis_penarikan', 'bunga')->selectRaw('investor_id, SUM(nominal_uang) AS total_dibayar')
+            ->groupBy('investor_id')->pluck('total_dibayar', 'investor_id');
+
+        $investors->each(function (Investor $person) use ($projectId, $latestSchedules, $paidInterest): void {
+            $receipts = Receipt::query()->where('project_id', $projectId)->where('jenis_transaksi', 'investor')
+                ->where('investor_id', $person->id)->orderBy('tanggal_transaksi')->orderBy('id')->get();
+            $totalInterest = 0.0;
+            $dailyInterest = 0.0;
+            foreach ($receipts as $receipt) {
+                $schedule = $receipt->kode ? $latestSchedules->get($receipt->investor_id . ':' . $receipt->kode) : $receipt;
+                $lastDueDate = collect([
+                    $schedule->tanggal_jatuh_tempo,
+                    $schedule->tanggal_jatuh_tempo_2,
+                    $schedule->tanggal_jatuh_tempo_3,
+                    $schedule->tanggal_jatuh_tempo_4,
+                ])->filter()->last();
+                $dailyInterest += (float) $receipt->nominal_uang * ((float) ($receipt->bunga ?? 0) / 100) / 365;
+                if (! $lastDueDate) {
+                    continue;
+                }
+
+                $previousDate = \Carbon\CarbonImmutable::parse($receipt->tanggal_transaksi)->startOfDay();
+                foreach ([
+                    $schedule->tanggal_jatuh_tempo,
+                    $schedule->tanggal_jatuh_tempo_2,
+                    $schedule->tanggal_jatuh_tempo_3,
+                    $schedule->tanggal_jatuh_tempo_4,
+                ] as $dueDate) {
+                    if (! $dueDate) {
+                        continue;
+                    }
+                    $due = \Carbon\CarbonImmutable::parse($dueDate)->startOfDay();
+                    $days = max(0, $previousDate->diffInDays($due));
+                    $totalInterest += (float) $receipt->nominal_uang * ((float) ($receipt->bunga ?? 0) / 100) * ($days / 365);
+                    $previousDate = $due;
+                }
+            }
+
+            $person->bunga_perhari = $dailyInterest;
+            $person->bunga_total = $totalInterest;
+            $person->bunga_terbayar = (float) ($paidInterest[$person->id] ?? 0);
+            $person->bunga_sisa = max(0, $totalInterest - $person->bunga_terbayar);
+        });
+
         $modal = $modal->sortByDesc(fn (Investor $person) => (float) ($person->persentase ?? 0))->values();
         $investors = $investors->sortByDesc('total_investasi')->values();
 
@@ -49,6 +99,10 @@ class DashboardController extends Controller
             'sisaModal' => $sisaModal,
             'totalModal' => $totalModal,
             'totalInvestor' => $totalInvestor,
+            'totalDailyInterest' => $investors->sum('bunga_perhari'),
+            'totalScheduledInterest' => $investors->sum('bunga_total'),
+            'totalPaidInterest' => $investors->sum('bunga_terbayar'),
+            'totalRemainingInterest' => $investors->sum('bunga_sisa'),
         ]);
     }
 
