@@ -8,6 +8,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
@@ -15,11 +16,16 @@ class ReceiptController extends Controller
 {
     public function index(): JsonResponse
     {
-        return response()->json(Receipt::query()->where('project_id', session('active_project_id'))->with('investor:id,nama,jenis')->orderByDesc('tanggal_transaksi')->orderByDesc('id')->get()->map(fn (Receipt $receipt) => [
+        return response()->json(Receipt::query()->where('project_id', session('active_project_id'))->with(['investor:id,nama,jenis', 'investmentGroup.terms'])->orderByDesc('tanggal_transaksi')->orderByDesc('id')->get()->map(fn (Receipt $receipt) => [
             'id' => $receipt->id,
             'tanggal_transaksi' => $receipt->tanggal_transaksi->format('Y-m-d'),
             'investor_id' => $receipt->investor_id,
             'kode' => $receipt->kode,
+            'investment_group_id' => $receipt->investment_group_id,
+            'kode_kelompok' => $receipt->investmentGroup?->kode,
+            'termin_kelompok' => $receipt->investmentGroup?->terms->map(fn ($term): array => [
+                'termin' => $term->termin, 'tanggal' => $term->tanggal_jatuh_tempo->format('Y-m-d'),
+            ])->values(),
             'nama' => $receipt->investor?->nama,
             'jenis' => $receipt->jenis_transaksi,
             'nominal_uang' => $receipt->nominal_uang,
@@ -41,6 +47,7 @@ class ReceiptController extends Controller
     {
         abort_unless($investor->jenis === 'investor', 404);
         $codes = Receipt::query()->where('investor_id', $investor->id)
+            ->where('project_id', session('active_project_id'))->whereNull('investment_group_id')
             ->where('jenis_transaksi', 'investor')->whereNotNull('kode')
             ->orderByDesc('tanggal_transaksi')->orderByDesc('id')->get()
             ->groupBy('kode')->map(fn ($receipts, $code) => [
@@ -53,31 +60,52 @@ class ReceiptController extends Controller
 
     public function store(Request $request): JsonResponse
     {
-        $receipt = Receipt::create($this->validatedData($request));
+        $receipt = DB::transaction(function () use ($request): Receipt {
+            Investor::query()->whereKey($request->input('investor_id'))->lockForUpdate()->first();
+
+            return Receipt::create($this->validatedData($request));
+        });
+
         return response()->json(['message' => 'Penerimaan berhasil ditambahkan.', 'receipt' => $receipt], 201);
     }
 
     public function update(Request $request, Receipt $receipt): JsonResponse
     {
         abort_unless((int) $receipt->project_id === (int) session('active_project_id'), 404);
-        $receipt->update($this->validatedData($request, $receipt));
+        DB::transaction(function () use ($request, $receipt): void {
+            Investor::query()->whereIn('id', [$receipt->investor_id, $request->input('investor_id')])->orderBy('id')->lockForUpdate()->get();
+            $receipt = Receipt::query()->lockForUpdate()->findOrFail($receipt->id);
+            if ($receipt->investment_group_id) {
+                throw ValidationException::withMessages(['receipt' => 'Setoran dalam kelompok tidak dapat diubah satu per satu.']);
+            }
+            $receipt->update($this->validatedData($request, $receipt));
+        });
+
         return response()->json(['message' => 'Penerimaan berhasil diperbarui.']);
     }
 
     public function destroy(Receipt $receipt): JsonResponse
     {
         abort_unless((int) $receipt->project_id === (int) session('active_project_id'), 404);
-        $receipt->delete();
+        DB::transaction(function () use ($receipt): void {
+            Investor::query()->whereKey($receipt->investor_id)->lockForUpdate()->first();
+            $receipt = Receipt::query()->lockForUpdate()->findOrFail($receipt->id);
+            if ($receipt->investment_group_id) {
+                throw ValidationException::withMessages(['receipt' => 'Setoran dalam kelompok tidak dapat dihapus satu per satu.']);
+            }
+            $receipt->delete();
+        });
+
         return response()->json(['message' => 'Penerimaan berhasil dihapus.']);
     }
 
     public function pdf(Receipt $receipt): Response
     {
-        $receipt->load('investor');
+        $receipt->load(['investor', 'investmentGroup.terms']);
         abort_unless((int) $receipt->project_id === (int) session('active_project_id'), 404);
-        $money = 'Rp ' . number_format((float) $receipt->nominal_uang, 0, ',', '.');
+        $money = 'Rp '.number_format((float) $receipt->nominal_uang, 0, ',', '.');
         $transactionDate = $receipt->tanggal_transaksi->format('d/m/Y');
-        $investorName = ($receipt->investor?->nama ?? '-') . ($receipt->kode ? ' (' . $receipt->kode . ')' : '');
+        $investorName = ($receipt->investor?->nama ?? '-').($receipt->kode ? ' ('.$receipt->kode.')' : '');
         $kind = ucfirst($receipt->jenis_transaksi ?? '-');
         $logoPath = public_path('images/bhagya-group-logo-receipt.jpg');
         $logo = file_get_contents($logoPath);
@@ -89,11 +117,11 @@ class ReceiptController extends Controller
         $content .= $this->pdfTextAt('BHAGYA BRIDGING', 'F2', 21, 151, 793, [1, 1, 1]);
         $content .= $this->pdfTextAt('BUKTI PENERIMAAN DANA', 'F1', 10, 152, 773, [0.82, 0.88, 0.9]);
         $content .= $this->pdfTextAt('KWITANSI', 'F2', 23, 42, 681, [0.06, 0.22, 0.32]);
-        $content .= $this->pdfTextAt('No. ' . str_pad((string) $receipt->id, 6, '0', STR_PAD_LEFT), 'F2', 10, 430, 691, [0.35, 0.4, 0.45]);
+        $content .= $this->pdfTextAt('No. '.str_pad((string) $receipt->id, 6, '0', STR_PAD_LEFT), 'F2', 10, 430, 691, [0.35, 0.4, 0.45]);
         $content .= $this->pdfLine(42, 665, 553, 665, [0.82, 0.85, 0.88]);
         $content .= $this->pdfTextAt('TELAH DITERIMA DARI', 'F2', 8, 42, 642, [0.4, 0.46, 0.5]);
         $content .= $this->pdfTextAt($investorName, 'F2', 16, 42, 615, [0.1, 0.16, 0.2]);
-        $content .= $this->pdfTextAt('Jenis pemodal: ' . $kind, 'F1', 10, 42, 594, [0.35, 0.4, 0.45]);
+        $content .= $this->pdfTextAt('Jenis pemodal: '.$kind, 'F1', 10, 42, 594, [0.35, 0.4, 0.45]);
         $content .= $this->pdfRect(42, 519, 511, 53, [0.94, 0.97, 0.97]);
         $content .= $this->pdfTextAt('JUMLAH PENERIMAAN', 'F2', 8, 58, 553, [0.3, 0.4, 0.43]);
         $content .= $this->pdfTextAt($money, 'F2', 22, 58, 530, [0.04, 0.36, 0.43]);
@@ -101,23 +129,32 @@ class ReceiptController extends Controller
         $details = [
             ['Tanggal transaksi', $transactionDate],
         ];
+        if ($receipt->investment_group_id) {
+            $details[] = ['Kelompok pokok', $receipt->investmentGroup->kode];
+            $details[] = ['Mulai bagi hasil', $receipt->investmentGroup->tanggal_mulai->locale('id')->translatedFormat('d F Y')];
+        }
         if ($receipt->investor?->jenis === 'investor' && $receipt->bunga !== null) {
-            $details[] = ['Bunga', rtrim(rtrim(number_format((float) $receipt->bunga, 2, ',', '.'), '0'), ',') . '%'];
+            $details[] = ['Bunga', rtrim(rtrim(number_format((float) $receipt->bunga, 2, ',', '.'), '0'), ',').'%'];
             $schedule = $receipt;
-            if ($receipt->kode) {
+            if ($receipt->investment_group_id) {
+                $schedule = clone $receipt;
+                $schedule->applyGroupTerms();
+            } elseif ($receipt->kode) {
                 $schedule = Receipt::query()->where('project_id', $receipt->project_id)
                     ->where('investor_id', $receipt->investor_id)->where('jenis_transaksi', 'investor')
                     ->where('kode', $receipt->kode)->orderByDesc('tanggal_transaksi')->orderByDesc('id')->first() ?? $receipt;
             }
-            $previousDate = CarbonImmutable::parse($schedule->tanggal_transaksi)->startOfDay();
+            $previousDate = CarbonImmutable::parse($receipt->investmentGroup?->tanggal_mulai ?? $schedule->tanggal_transaksi)->startOfDay();
             foreach ([$schedule->tanggal_jatuh_tempo, $schedule->tanggal_jatuh_tempo_2, $schedule->tanggal_jatuh_tempo_3, $schedule->tanggal_jatuh_tempo_4] as $index => $dueDate) {
-                if (! $dueDate) continue;
+                if (! $dueDate) {
+                    continue;
+                }
                 $due = CarbonImmutable::parse($dueDate)->startOfDay();
                 $days = max(0, $previousDate->diffInDays($due));
                 $interestAmount = (float) $receipt->nominal_uang * ((float) $receipt->bunga / 100) * ($days / 365);
                 $details[] = [
-                    'Bunga termin ' . ($index + 1) . ' (' . $due->format('d/m/Y') . ')',
-                    'Rp ' . number_format($interestAmount, 0, ',', '.'),
+                    'Bunga termin '.($index + 1).' ('.$due->format('d/m/Y').')',
+                    'Rp '.number_format($interestAmount, 0, ',', '.'),
                 ];
                 $previousDate = $due;
             }
@@ -138,7 +175,7 @@ class ReceiptController extends Controller
             $noteY -= 16;
         }
         $thanksY = min(363, $noteY - 16);
-        $signatureY = max(150, $thanksY - 68);
+        $signatureY = max(90, $thanksY - 68);
         $content .= $this->pdfTextAt('Terima kasih atas kepercayaan Anda.', 'F1', 10, 50, $thanksY, [0.35, 0.4, 0.45]);
         $content .= $this->pdfTextAt('Hormat kami,', 'F1', 10, 390, $signatureY + 45, [0.35, 0.4, 0.45]);
         $content .= $this->pdfLine(390, $signatureY, 535, $signatureY, [0.35, 0.4, 0.45]);
@@ -147,9 +184,10 @@ class ReceiptController extends Controller
         $content .= $this->pdfTextAt('BHAGYA BRIDGING  |  Bukti penerimaan dana', 'F1', 8, 42, 48, [0.5, 0.55, 0.58]);
 
         $pdf = $this->makePdf($content, $logo, $logoWidth, $logoHeight);
+
         return response($pdf, 200, [
             'Content-Type' => 'application/pdf',
-            'Content-Disposition' => 'inline; filename="kwitansi-penerimaan-' . $receipt->id . '.pdf"',
+            'Content-Disposition' => 'inline; filename="kwitansi-penerimaan-'.$receipt->id.'.pdf"',
         ]);
     }
 
@@ -203,6 +241,7 @@ class ReceiptController extends Controller
                 $data['kode'] = $receipt->kode ?? $this->nextInvestorCode((int) $investor->id);
             } elseif ($codeMode === 'lama') {
                 $existingCode = Receipt::query()->where('investor_id', $investor->id)
+                    ->where('project_id', session('active_project_id'))->whereNull('investment_group_id')
                     ->where('jenis_transaksi', 'investor')
                     ->where('kode', $selectedCode)->orderByDesc('tanggal_transaksi')->orderByDesc('id')->first();
                 if (! $existingCode) {
@@ -234,18 +273,20 @@ class ReceiptController extends Controller
             ->map(fn (Receipt $receipt) => preg_match('/-(\d+)$/', (string) $receipt->kode, $matches) ? (int) $matches[1] : 0)
             ->max() ?? 0;
 
-        return '-' . str_pad((string) ($lastNumber + 1), 3, '0', STR_PAD_LEFT);
+        return '-'.str_pad((string) ($lastNumber + 1), 3, '0', STR_PAD_LEFT);
     }
 
     private function pdfText(string $value): string
     {
         $value = iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $value) ?: $value;
+
         return str_replace(['\\', '(', ')', "\r", "\n"], ['\\\\', '\\(', '\\)', '', ' '], $value);
     }
 
     private function pdfTextAt(string $text, string $font, int $size, int $x, int $y, array $color): string
     {
         [$r, $g, $b] = $color;
+
         return sprintf("BT\n%.3F %.3F %.3F rg\n/%s %d Tf\n%d %d Td\n(%s) Tj\nET\n", $r, $g, $b, $font, $size, $x, $y, $this->pdfText($text));
     }
 
@@ -265,23 +306,24 @@ class ReceiptController extends Controller
             '<< /Type /Catalog /Pages 2 0 R >>',
             '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
             '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> /XObject << /Logo 7 0 R >> >> /Contents 4 0 R >>',
-            '<< /Length ' . strlen($content) . ">>\nstream\n{$content}\nendstream",
+            '<< /Length '.strlen($content).">>\nstream\n{$content}\nendstream",
             '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
             '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>',
-            '<< /Type /XObject /Subtype /Image /Width ' . $logoWidth . ' /Height ' . $logoHeight . ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' . strlen($logo) . ">>\nstream\n{$logo}\nendstream",
+            '<< /Type /XObject /Subtype /Image /Width '.$logoWidth.' /Height '.$logoHeight.' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length '.strlen($logo).">>\nstream\n{$logo}\nendstream",
         ];
 
         $pdf = "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
         $offsets = [0];
         foreach ($objects as $index => $object) {
             $offsets[] = strlen($pdf);
-            $pdf .= ($index + 1) . " 0 obj\n{$object}\nendobj\n";
+            $pdf .= ($index + 1)." 0 obj\n{$object}\nendobj\n";
         }
         $xref = strlen($pdf);
-        $pdf .= 'xref' . "\n0 " . (count($objects) + 1) . "\n0000000000 65535 f \n";
+        $pdf .= 'xref'."\n0 ".(count($objects) + 1)."\n0000000000 65535 f \n";
         foreach (array_slice($offsets, 1) as $offset) {
             $pdf .= sprintf("%010d 00000 n \n", $offset);
         }
-        return $pdf . 'trailer' . "\n<< /Size " . (count($objects) + 1) . " /Root 1 0 R >>\nstartxref\n{$xref}\n%%EOF";
+
+        return $pdf.'trailer'."\n<< /Size ".(count($objects) + 1)." /Root 1 0 R >>\nstartxref\n{$xref}\n%%EOF";
     }
 }

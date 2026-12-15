@@ -2,8 +2,9 @@
 
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\DashboardController;
-use App\Http\Controllers\InvestorController;
 use App\Http\Controllers\InterestRecapController;
+use App\Http\Controllers\InvestmentGroupController;
+use App\Http\Controllers\InvestorController;
 use App\Http\Controllers\InvestorPortalAuthController;
 use App\Http\Controllers\InvestorPortalController;
 use App\Http\Controllers\ProjectController;
@@ -23,6 +24,7 @@ Route::middleware('auth:investor')->group(function () {
     Route::get('/pemodal/dashboard', [InvestorPortalController::class, 'dashboard'])->name('investor-portal.dashboard');
     Route::get('/pemodal/detail', [InvestorPortalController::class, 'dailyDetail'])->name('investor-portal.detail');
     Route::get('/pemodal/histori', [InvestorPortalController::class, 'history'])->name('investor-portal.history');
+    Route::get('/pemodal/termin', [InvestorPortalController::class, 'installments'])->name('investor-portal.installments');
     Route::post('/pemodal/logout', [InvestorPortalAuthController::class, 'logout'])->name('investor-portal.logout');
 });
 
@@ -32,6 +34,7 @@ Route::middleware('auth')->group(function () {
     Route::get('/api/dashboard/pemodal/{investor}/bunga-harian', [DashboardController::class, 'investorDailyInterest'])->name('dashboard.investor-daily-interest');
     Route::get('/dashboard/investor/{investor}/bunga-harian', [DashboardController::class, 'investorDailyInterestPage'])->name('dashboard.investor-daily-interest.page');
     Route::view('/penerimaan', 'receipts.index')->name('receipts.page');
+    Route::view('/penerimaan/pengelompokan', 'receipts.groups')->name('investment-groups.page');
     Route::view('/penarikan', 'withdrawals.index')->name('withdrawals.page');
     Route::get('/rekap-bunga', [InterestRecapController::class, 'index'])->name('interest-recap.page');
     Route::get('/api/rekap-bunga/notifikasi', [InterestRecapController::class, 'notifications'])->name('interest-recap.notifications');
@@ -43,6 +46,8 @@ Route::middleware('auth')->group(function () {
     Route::delete('/api/penarikan/{withdrawal}', [WithdrawalController::class, 'destroy'])->name('withdrawals.destroy');
     Route::get('/penarikan/{withdrawal}/kwitansi', [WithdrawalController::class, 'pdf'])->name('withdrawals.pdf');
     Route::get('/api/penerimaan', [ReceiptController::class, 'index'])->name('receipts.index');
+    Route::get('/api/pengelompokan/{investor}/setoran', [InvestmentGroupController::class, 'receipts'])->name('investment-groups.receipts');
+    Route::post('/api/pengelompokan', [InvestmentGroupController::class, 'store'])->name('investment-groups.store');
     Route::get('/api/penerimaan-pemodal', [ReceiptController::class, 'investors'])->name('receipts.investors');
     Route::get('/api/penerimaan-kode/{investor}', [ReceiptController::class, 'investorCodes'])->name('receipts.codes');
     Route::post('/api/penerimaan', [ReceiptController::class, 'store'])->name('receipts.store');

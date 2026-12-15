@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\Project;
 use App\Models\Receipt;
 use App\Models\Withdrawal;
 use Carbon\CarbonImmutable;
@@ -15,7 +16,7 @@ class InvestmentLedger
         if ($allProjects) {
             $projectIds = Receipt::query()->where('investor_id', $investorId)->where('jenis_transaksi', 'investor')
                 ->whereDate('tanggal_transaksi', '<=', $cutoff)->distinct()->pluck('project_id');
-            $projectNames = \App\Models\Project::query()->whereIn('id', $projectIds)->pluck('nama_proyek', 'id');
+            $projectNames = Project::query()->whereIn('id', $projectIds)->pluck('nama_proyek', 'id');
             $combined = [];
             foreach ($projectIds as $id) {
                 foreach ($this->dailyInterestHistory($investorId, $cutoff, (int) $id) as $row) {
@@ -26,7 +27,7 @@ class InvestmentLedger
                         'saldo_bunga' => 0.0, 'penarikan_pokok' => 0.0,
                     ];
                     if ($row['deskripsi'] !== 'Bunga berjalan') {
-                        $combined[$key]['deskripsi'][] = ($projectNames[$id] ?? 'Proyek') . ': ' . $row['deskripsi'];
+                        $combined[$key]['deskripsi'][] = ($projectNames[$id] ?? 'Proyek').': '.$row['deskripsi'];
                     }
                     foreach (['sisa_pokok', 'bunga_harian', 'penarikan_bunga', 'saldo_bunga', 'penarikan_pokok'] as $field) {
                         $combined[$key][$field] += $row[$field];
@@ -34,11 +35,13 @@ class InvestmentLedger
                 }
             }
             ksort($combined);
+
             return array_values(array_map(function (array $row): array {
                 $row['deskripsi'] = $row['deskripsi'] ? implode('; ', $row['deskripsi']) : 'Bunga berjalan';
                 foreach (['sisa_pokok', 'bunga_harian', 'penarikan_bunga', 'saldo_bunga', 'penarikan_pokok'] as $field) {
                     $row[$field] = round($row[$field], 2);
                 }
+
                 return $row;
             }, $combined));
         }
@@ -46,8 +49,12 @@ class InvestmentLedger
         $projectId ??= session('active_project_id');
         $receipts = Receipt::query()->where('investor_id', $investorId)->where('project_id', $projectId)
             ->where('jenis_transaksi', 'investor')->whereDate('tanggal_transaksi', '<=', $cutoff)
+            ->with('investmentGroup.terms')
             ->orderBy('tanggal_transaksi')->orderBy('id')->get();
-        if ($receipts->isEmpty()) return [];
+        $receipts->each(fn (Receipt $receipt) => $receipt->applyGroupTerms());
+        if ($receipts->isEmpty()) {
+            return [];
+        }
 
         $withdrawals = Withdrawal::query()->where('investor_id', $investorId)->where('project_id', $projectId)
             ->where('jenis_transaksi', 'investor')->whereDate('tanggal_penarikan', '<=', $cutoff)
@@ -67,7 +74,7 @@ class InvestmentLedger
             $dailyInterest = 0.0;
             $descriptions = [];
             $resetCodes = array_values(array_unique(array_filter(array_map(
-                fn (Receipt $receipt) => $receipt->kode,
+                fn (Receipt $receipt) => $receipt->investment_group_id ? null : $receipt->kode,
                 $byDate[$day->format('Y-m-d')]['setoran'] ?? [],
             ))));
             if ($resetCodes) {
@@ -81,7 +88,7 @@ class InvestmentLedger
             }
             if ($day->greaterThan($start)) {
                 foreach ($lots as &$lot) {
-                    if ($lot['principal'] > 0 && $lot['rate'] > 0) {
+                    if ($lot['principal'] > 0 && $lot['rate'] > 0 && $day->greaterThan($lot['starts_at'])) {
                         $increment = $lot['principal'] * ($lot['rate'] / 100) / 365;
                         $lot['interest'] += $increment;
                         $dailyInterest += $increment;
@@ -90,7 +97,7 @@ class InvestmentLedger
                 unset($lot);
             }
             if ($dailyInterest > 0) {
-                $descriptions[] = 'Bunga bertambah ' . number_format($dailyInterest, 0, ',', '.');
+                $descriptions[] = 'Bunga bertambah '.number_format($dailyInterest, 0, ',', '.');
             }
 
             $principalWithdrawn = 0.0;
@@ -102,32 +109,41 @@ class InvestmentLedger
                     'rate' => (float) ($receipt->bunga ?? 0),
                     'interest' => 0.0,
                     'kode' => $receipt->kode,
+                    'starts_at' => $receipt->investmentGroup?->tanggal_mulai ?? $day,
                 ];
-                $descriptions[] = 'Setoran' . ($receipt->kode ? ' ' . $receipt->kode : '') . ' ' . number_format((float) $receipt->nominal_uang, 0, ',', '.')
-                    . ' (bunga ' . rtrim(rtrim(number_format((float) ($receipt->bunga ?? 0), 2, ',', '.'), '0'), ',') . '%)';
+                $descriptions[] = 'Setoran'.($receipt->kode ? ' '.$receipt->kode : '').' '.number_format((float) $receipt->nominal_uang, 0, ',', '.')
+                    .' (bunga '.rtrim(rtrim(number_format((float) ($receipt->bunga ?? 0), 2, ',', '.'), '0'), ',').'%)';
             }
             foreach ($byDate[$dateKey]['penarikan'] ?? [] as $withdrawal) {
                 $remaining = (float) $withdrawal->nominal_uang;
                 if ($withdrawal->jenis_penarikan === 'pokok') {
                     $principalWithdrawn += $remaining;
-                    $descriptions[] = 'Penarikan modal' . ($withdrawal->kode ? ' ' . $withdrawal->kode : '') . ' ' . number_format($remaining, 0, ',', '.');
+                    $descriptions[] = 'Penarikan modal'.($withdrawal->kode ? ' '.$withdrawal->kode : '').' '.number_format($remaining, 0, ',', '.');
                     foreach ($lots as &$lot) {
-                        if ($withdrawal->kode && $lot['kode'] !== $withdrawal->kode) continue;
+                        if ($withdrawal->kode && $lot['kode'] !== $withdrawal->kode) {
+                            continue;
+                        }
                         $take = min($lot['principal'], $remaining);
                         $lot['principal'] -= $take;
                         $remaining -= $take;
-                        if ($remaining <= 0.00001) break;
+                        if ($remaining <= 0.00001) {
+                            break;
+                        }
                     }
                     unset($lot);
                 } else {
                     $interestWithdrawn += $remaining;
-                    $descriptions[] = 'Penarikan bunga' . ($withdrawal->kode ? ' ' . $withdrawal->kode : '') . ' ' . number_format($remaining, 0, ',', '.');
+                    $descriptions[] = 'Penarikan bunga'.($withdrawal->kode ? ' '.$withdrawal->kode : '').' '.number_format($remaining, 0, ',', '.');
                     foreach ($lots as &$lot) {
-                        if ($withdrawal->kode && $lot['kode'] !== $withdrawal->kode) continue;
+                        if ($withdrawal->kode && $lot['kode'] !== $withdrawal->kode) {
+                            continue;
+                        }
                         $take = min($lot['interest'], $remaining);
                         $lot['interest'] -= $take;
                         $remaining -= $take;
-                        if ($remaining <= 0.00001) break;
+                        if ($remaining <= 0.00001) {
+                            break;
+                        }
                     }
                     unset($lot);
                 }
@@ -152,8 +168,12 @@ class InvestmentLedger
         $cutoff = CarbonImmutable::parse($asOf)->startOfDay();
         $projectId ??= session('active_project_id');
         $receipts = Receipt::query()->where('investor_id', $investorId)->where('project_id', $projectId)->where('jenis_transaksi', $kind)
-            ->when($code !== null, fn ($q) => $q->where('kode', $code))
+            ->with('investmentGroup.terms')
+            ->when($code !== null, fn ($query) => $query->where(fn ($query) => $query
+                ->where(fn ($query) => $query->whereNull('investment_group_id')->where('kode', $code))
+                ->orWhereHas('investmentGroup', fn ($query) => $query->where('kode', $code))))
             ->whereDate('tanggal_transaksi', '<=', $cutoff)->orderBy('tanggal_transaksi')->orderBy('id')->get();
+        $receipts->each(fn (Receipt $receipt) => $receipt->applyGroupTerms());
         $withdrawals = Withdrawal::query()->where('investor_id', $investorId)->where('project_id', $projectId)->where('jenis_transaksi', $kind)
             ->when($code !== null, fn ($q) => $q->where('kode', $code))
             ->whereDate('tanggal_penarikan', '<=', $cutoff)->when($excludeWithdrawalId, fn ($q) => $q->where('id', '<>', $excludeWithdrawalId))
@@ -174,7 +194,7 @@ class InvestmentLedger
         $principalWithdrawn = 0.0;
         $interestWithdrawn = 0.0;
         foreach ($events as $event) {
-            if ($event['type'] === 'setoran' && $event['record']->kode) {
+            if ($event['type'] === 'setoran' && $event['record']->kode && ! $event['record']->investment_group_id) {
                 foreach ($lots as &$lot) {
                     if ($lot['kode'] === $event['record']->kode) {
                         $lot['interest'] = 0.0;
@@ -192,8 +212,8 @@ class InvestmentLedger
                 $lots[] = [
                     'receipt_id' => $record->id,
                     'kode' => $record->kode,
-                    'date' => $event['date'],
-                    'opened_date' => $event['date'],
+                    'date' => CarbonImmutable::parse($record->investmentGroup?->tanggal_mulai ?? $event['date'])->startOfDay(),
+                    'opened_date' => CarbonImmutable::parse($record->investmentGroup?->tanggal_mulai ?? $event['date'])->startOfDay(),
                     'closed_date' => null,
                     'principal' => (float) $record->nominal_uang,
                     'rate' => $kind === 'investor' ? (float) ($record->bunga ?? 0) : 0.0,
@@ -209,6 +229,7 @@ class InvestmentLedger
                     'tanggal_jatuh_tempo_4' => $record->tanggal_jatuh_tempo_4?->format('Y-m-d'),
                     'keterangan' => $record->keterangan,
                 ];
+
                 continue;
             }
 
@@ -218,25 +239,33 @@ class InvestmentLedger
                 $principalWithdrawn += $amount;
                 $remaining = $amount;
                 foreach ($lots as &$lot) {
-                    if ($targetCode && $lot['kode'] !== $targetCode) continue;
+                    if ($targetCode && $lot['kode'] !== $targetCode) {
+                        continue;
+                    }
                     $take = min($lot['principal'], $remaining);
                     $lot['principal'] -= $take;
                     $remaining -= $take;
                     if ($lot['principal'] <= 0.00001 && $lot['closed_date'] === null) {
                         $lot['closed_date'] = $event['date'];
                     }
-                    if ($remaining <= 0.00001) break;
+                    if ($remaining <= 0.00001) {
+                        break;
+                    }
                 }
                 unset($lot);
             } else {
                 $interestWithdrawn += $amount;
                 $remaining = $amount;
                 foreach ($lots as &$lot) {
-                    if ($targetCode && $lot['kode'] !== $targetCode) continue;
+                    if ($targetCode && $lot['kode'] !== $targetCode) {
+                        continue;
+                    }
                     $take = min($lot['interest'], $remaining);
                     $lot['interest'] -= $take;
                     $remaining -= $take;
-                    if ($remaining <= 0.00001) break;
+                    if ($remaining <= 0.00001) {
+                        break;
+                    }
                 }
                 unset($lot);
             }
@@ -266,7 +295,7 @@ class InvestmentLedger
                         $entry['bunga_berjalan'] = round($lot['interest'], 2);
                         $entry['sisa_pokok'] = round($lot['principal'], 2);
                         $endDate = $lot['closed_date'] ?? $cutoff;
-                        $entry['hari_berjalan'] = $lot['opened_date']->diffInDays($endDate);
+                        $entry['hari_berjalan'] = max(0, $lot['opened_date']->diffInDays($endDate));
                         break;
                     }
                 }
@@ -275,7 +304,7 @@ class InvestmentLedger
         unset($entry);
 
         return [
-            'pokok_awal' => round(Receipt::query()->where('investor_id', $investorId)->where('project_id', $projectId)->where('jenis_transaksi', $kind)->whereDate('tanggal_transaksi', '<=', $cutoff)->sum('nominal_uang'), 2),
+            'pokok_awal' => round((float) $receipts->sum('nominal_uang'), 2),
             'pokok' => round(array_sum(array_column($lots, 'principal')), 2),
             'bunga_berjalan' => round(array_sum(array_column($lots, 'interest')), 2),
             'pokok_ditarik' => round($principalWithdrawn, 2),
@@ -291,7 +320,9 @@ class InvestmentLedger
             if ($days > 0 && $lot['principal'] > 0 && $lot['rate'] > 0) {
                 $lot['interest'] += $lot['principal'] * ($lot['rate'] / 100) * ($days / 365);
             }
-            $lot['date'] = $date;
+            if ($date->greaterThan($lot['date'])) {
+                $lot['date'] = $date;
+            }
         }
         unset($lot);
     }

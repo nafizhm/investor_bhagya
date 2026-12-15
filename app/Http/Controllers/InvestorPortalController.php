@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\Investor;
 use App\Models\Project;
+use App\Services\InstallmentSchedule;
 use App\Services\InvestmentLedger;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Auth;
@@ -11,6 +12,30 @@ use Illuminate\View\View;
 
 class InvestorPortalController extends Controller
 {
+    public function installments(InstallmentSchedule $schedule): View
+    {
+        /** @var Investor $investor */
+        $investor = Auth::guard('investor')->user();
+        $receipts = $investor->receipts()->where('jenis_transaksi', 'investor')
+            ->with(['project', 'investor', 'investmentGroup.terms'])->orderBy('tanggal_transaksi')->orderBy('id')->get();
+        $rowsByReceipt = collect($schedule->calculate($receipts))->groupBy('receipt_id');
+        $deposits = $receipts->groupBy(fn ($receipt): string => $receipt->investment_group_id
+            ? 'group:'.$receipt->investment_group_id : 'receipt:'.$receipt->id)
+            ->map(function ($members) use ($rowsByReceipt): array {
+                $receipt = clone $members->first();
+                if ($receipt->investment_group_id) {
+                    $receipt->applyGroupTerms();
+                    $receipt->tanggal_transaksi = $receipt->investmentGroup->tanggal_mulai;
+                    $receipt->nominal_uang = $members->sum('nominal_uang');
+                }
+
+                return ['receipt' => $receipt, 'members' => $members,
+                    'installments' => $rowsByReceipt->get($receipt->id, collect())];
+            })->values();
+
+        return view('investor-portal.installments', compact('investor', 'deposits'));
+    }
+
     public function dashboard(InvestmentLedger $ledger): View
     {
         /** @var Investor $investor */

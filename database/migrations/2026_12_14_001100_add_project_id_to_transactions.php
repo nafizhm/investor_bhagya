@@ -13,15 +13,19 @@ return new class extends Migration
             $table->foreignId('project_id')->nullable()->after('investor_id')->constrained('projects')->restrictOnDelete();
         });
 
-        DB::table('receipts')->join('investors', 'investors.id', '=', 'receipts.investor_id')
-            ->update(['receipts.project_id' => DB::raw('investors.project_id')]);
+        DB::table('receipts')->update([
+            'project_id' => DB::table('investors')->select('project_id')
+                ->whereColumn('investors.id', 'receipts.investor_id')->limit(1),
+        ]);
 
         Schema::table('withdrawals', function (Blueprint $table) {
             $table->foreignId('project_id')->nullable()->after('investor_id')->constrained('projects')->restrictOnDelete();
         });
 
-        DB::table('withdrawals')->join('investors', 'investors.id', '=', 'withdrawals.investor_id')
-            ->update(['withdrawals.project_id' => DB::raw('investors.project_id')]);
+        DB::table('withdrawals')->update([
+            'project_id' => DB::table('investors')->select('project_id')
+                ->whereColumn('investors.id', 'withdrawals.investor_id')->limit(1),
+        ]);
     }
 
     public function down(): void

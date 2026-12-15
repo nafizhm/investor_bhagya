@@ -3,11 +3,14 @@
 namespace App\Http\Controllers;
 
 use App\Models\Investor;
+use App\Models\Project;
 use App\Models\Receipt;
 use App\Models\Withdrawal;
 use App\Services\InvestmentLedger;
 use Carbon\Carbon;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 use Illuminate\View\View;
 
 class DashboardController extends Controller
@@ -15,8 +18,10 @@ class DashboardController extends Controller
     public function index(InvestmentLedger $ledger): View
     {
         if (! session('active_project_id')) {
-            $project = \App\Models\Project::query()->where('status', 'aktif')->orderBy('nama_proyek')->first();
-            if ($project) session(['active_project_id' => $project->id]);
+            $project = Project::query()->where('status', 'aktif')->orderBy('nama_proyek')->first();
+            if ($project) {
+                session(['active_project_id' => $project->id]);
+            }
         }
         $modal = Investor::query()->whereHas('receipts', fn ($query) => $query->where('project_id', session('active_project_id'))->where('jenis_transaksi', 'modal'))->get();
         $investors = Investor::query()->whereHas('receipts', fn ($query) => $query->where('project_id', session('active_project_id'))->where('jenis_transaksi', 'investor'))->get();
@@ -35,31 +40,37 @@ class DashboardController extends Controller
 
         $projectId = session('active_project_id');
         $latestSchedules = Receipt::query()->where('project_id', $projectId)->where('jenis_transaksi', 'investor')
+            ->whereNull('investment_group_id')
             ->whereNotNull('kode')->orderBy('tanggal_transaksi')->orderBy('id')->get()
-            ->keyBy(fn (Receipt $receipt) => $receipt->investor_id . ':' . $receipt->kode);
+            ->keyBy(fn (Receipt $receipt) => $receipt->investor_id.':'.$receipt->kode);
         $paidInterest = Withdrawal::query()->where('project_id', $projectId)->where('jenis_transaksi', 'investor')
             ->where('jenis_penarikan', 'bunga')->selectRaw('investor_id, SUM(nominal_uang) AS total_dibayar')
             ->groupBy('investor_id')->pluck('total_dibayar', 'investor_id');
 
         $investors->each(function (Investor $person) use ($projectId, $latestSchedules, $paidInterest): void {
             $receipts = Receipt::query()->where('project_id', $projectId)->where('jenis_transaksi', 'investor')
+                ->with('investmentGroup.terms')
                 ->where('investor_id', $person->id)->orderBy('tanggal_transaksi')->orderBy('id')->get();
             $totalInterest = 0.0;
             $dailyInterest = 0.0;
             foreach ($receipts as $receipt) {
-                $schedule = $receipt->kode ? $latestSchedules->get($receipt->investor_id . ':' . $receipt->kode) : $receipt;
+                $receipt->applyGroupTerms();
+                $schedule = $receipt->investment_group_id ? $receipt
+                    : ($receipt->kode ? $latestSchedules->get($receipt->investor_id.':'.$receipt->kode) : $receipt);
                 $lastDueDate = collect([
                     $schedule->tanggal_jatuh_tempo,
                     $schedule->tanggal_jatuh_tempo_2,
                     $schedule->tanggal_jatuh_tempo_3,
                     $schedule->tanggal_jatuh_tempo_4,
                 ])->filter()->last();
-                $dailyInterest += (float) $receipt->nominal_uang * ((float) ($receipt->bunga ?? 0) / 100) / 365;
+                if (! $receipt->investmentGroup || $receipt->investmentGroup->tanggal_mulai->lte(Carbon::today())) {
+                    $dailyInterest += (float) $receipt->nominal_uang * ((float) ($receipt->bunga ?? 0) / 100) / 365;
+                }
                 if (! $lastDueDate) {
                     continue;
                 }
 
-                $previousDate = \Carbon\CarbonImmutable::parse($receipt->tanggal_transaksi)->startOfDay();
+                $previousDate = CarbonImmutable::parse($receipt->investmentGroup?->tanggal_mulai ?? $receipt->tanggal_transaksi)->startOfDay();
                 foreach ([
                     $schedule->tanggal_jatuh_tempo,
                     $schedule->tanggal_jatuh_tempo_2,
@@ -69,7 +80,7 @@ class DashboardController extends Controller
                     if (! $dueDate) {
                         continue;
                     }
-                    $due = \Carbon\CarbonImmutable::parse($dueDate)->startOfDay();
+                    $due = CarbonImmutable::parse($dueDate)->startOfDay();
                     $days = max(0, $previousDate->diffInDays($due));
                     $totalInterest += (float) $receipt->nominal_uang * ((float) ($receipt->bunga ?? 0) / 100) * ($days / 365);
                     $previousDate = $due;
@@ -106,11 +117,12 @@ class DashboardController extends Controller
         ]);
     }
 
-    public function investorTransactions(Investor $investor, \Illuminate\Http\Request $request, InvestmentLedger $ledger): JsonResponse
+    public function investorTransactions(Investor $investor, Request $request, InvestmentLedger $ledger): JsonResponse
     {
         $kind = $request->query('jenis') === 'investor' ? 'investor' : 'modal';
         abort_unless(Receipt::query()->where('investor_id', $investor->id)->where('project_id', session('active_project_id'))->where('jenis_transaksi', $kind)->exists(), 404);
         $ledgerData = $ledger->calculate($investor->id, $kind, Carbon::today());
+
         return response()->json([
             'history' => array_map(fn (array $event) => [
                 'tanggal_transaksi' => $event['date'],
@@ -146,7 +158,9 @@ class DashboardController extends Controller
         $selectedMonth = in_array($requestedMonth, $validMonths, true) ? $requestedMonth : end($validMonths);
         $monthStart = Carbon::createFromFormat('Y-m', $selectedMonth)->startOfMonth();
         $monthEnd = $monthStart->copy()->endOfMonth();
-        if ($monthEnd->greaterThan(Carbon::today())) $monthEnd = Carbon::today();
+        if ($monthEnd->greaterThan(Carbon::today())) {
+            $monthEnd = Carbon::today();
+        }
         $monthRows = array_values(array_filter($allRows, fn (array $row) => str_starts_with($row['tanggal'], $selectedMonth)));
         $previousRows = array_values(array_filter($allRows, fn (array $row) => $row['tanggal'] < $monthStart->format('Y-m-d')));
         $previous = $previousRows ? end($previousRows) : null;
@@ -159,6 +173,7 @@ class DashboardController extends Controller
             'saldo_bunga' => $previous['saldo_bunga'] ?? 0,
             'saldo_sebelumnya' => true,
         ]);
+
         return response()->json([
             'history' => $monthRows,
             'bulan' => $selectedMonth,

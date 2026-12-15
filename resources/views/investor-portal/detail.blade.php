@@ -27,7 +27,7 @@
 </main>
 <form id="logoutForm" method="POST" action="{{ route('investor-portal.logout') }}" hidden>@csrf</form>
 <div class="logout-overlay" id="logoutConfirmation" role="presentation" hidden><section class="logout-dialog" role="alertdialog" aria-modal="true" aria-labelledby="logoutTitle" aria-describedby="logoutMessage"><div class="icon"><i class="fas fa-sign-out-alt"></i></div><h2 id="logoutTitle">Konfirmasi Keluar</h2><p id="logoutMessage">Apakah Anda yakin ingin keluar dari portal pemodal?</p><div class="logout-actions"><button class="logout-cancel" type="button" onclick="closeLogoutConfirm()">Batal</button><button class="logout-confirm" type="button" onclick="submitLogout()">Ya, Keluar</button></div></section></div>
-<nav class="bottom-nav" aria-label="Navigasi cepat"><a href="{{ route('investor-portal.dashboard') }}"><i class="fas fa-chart-pie"></i>Ringkasan</a><a class="active" href="{{ route('investor-portal.detail') }}"><i class="fas fa-list-alt"></i>Detail</a><a href="{{ route('investor-portal.history') }}"><i class="fas fa-history"></i>Histori</a><button type="button" onclick="openLogoutConfirm()"><i class="fas fa-sign-out-alt"></i>Keluar</button></nav>
+@include('investor-portal.navigation')
 <script>function openLogoutConfirm(){document.getElementById('logoutConfirmation').hidden=false}function closeLogoutConfirm(){document.getElementById('logoutConfirmation').hidden=true}function submitLogout(){document.getElementById('logoutForm').submit()}document.getElementById('logoutConfirmation').addEventListener('click',function(event){if(event.target===this)closeLogoutConfirm()});document.addEventListener('keydown',function(event){if(event.key==='Escape')closeLogoutConfirm()});</script>
 </body>
 </html>
