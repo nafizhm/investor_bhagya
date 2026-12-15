@@ -9,6 +9,31 @@ class InstallmentSchedule
 {
     public function __construct(private GroupedInterestSchedule $groupSchedule) {}
 
+    public function withPayments(iterable $receipts, iterable $withdrawals): array
+    {
+        $paidByCode = [];
+        foreach ($withdrawals as $withdrawal) {
+            $key = $withdrawal->project_id.':'.$withdrawal->investor_id.':'.($withdrawal->kode ?? '*');
+            $paidByCode[$key] = ($paidByCode[$key] ?? 0) + (float) $withdrawal->nominal_uang;
+        }
+        $rows = $this->calculate($receipts);
+        foreach ($rows as &$row) {
+            $key = $row['project_id'].':'.$row['investor_id'].':'.$row['kode'];
+            $legacyKey = $row['project_id'].':'.$row['investor_id'].':*';
+            $applied = min($row['jumlah'], (float) ($paidByCode[$key] ?? 0));
+            $paidByCode[$key] = max(0, (float) ($paidByCode[$key] ?? 0) - $applied);
+            $legacyApplied = min(max(0, $row['jumlah'] - $applied), (float) ($paidByCode[$legacyKey] ?? 0));
+            $paidByCode[$legacyKey] = max(0, (float) ($paidByCode[$legacyKey] ?? 0) - $legacyApplied);
+            $row['dibayar'] = round($applied + $legacyApplied, 2);
+            $row['belum_dibayar'] = round(max(0, $row['jumlah'] - $row['dibayar']), 2);
+            $row['status_pembayaran'] = $row['jumlah'] <= 0 ? 'nihil'
+                : ($row['belum_dibayar'] <= 0.009 ? 'lunas' : ($row['dibayar'] > 0 ? 'sebagian' : 'belum'));
+        }
+        unset($row);
+
+        return $rows;
+    }
+
     public function calculate(iterable $receipts): array
     {
         $receipts = collect($receipts);
@@ -19,6 +44,7 @@ class InstallmentSchedule
             foreach ($this->groupSchedule->calculate($group, (float) $members->sum('nominal_uang')) as $row) {
                 $rows[] = $row + [
                     'investor_id' => $receipt->investor_id,
+                    'project_id' => $receipt->project_id,
                     'receipt_id' => $receipt->id,
                     'investment_group_id' => $group->id,
                     'bulan' => substr($row['tanggal'], 0, 7),
@@ -57,6 +83,7 @@ class InstallmentSchedule
                 $amount = (float) $receipt->nominal_uang * ((float) ($receipt->bunga ?? 0) / 100) * ($days / 365);
                 $rows[] = [
                     'investor_id' => $receipt->investor_id,
+                    'project_id' => $receipt->project_id,
                     'receipt_id' => $receipt->id,
                     'bulan' => $due->format('Y-m'),
                     'tanggal' => $due->format('Y-m-d'),

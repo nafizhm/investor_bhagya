@@ -18,7 +18,9 @@ class InvestorPortalController extends Controller
         $investor = Auth::guard('investor')->user();
         $receipts = $investor->receipts()->where('jenis_transaksi', 'investor')
             ->with(['project', 'investor', 'investmentGroup.terms'])->orderBy('tanggal_transaksi')->orderBy('id')->get();
-        $rowsByReceipt = collect($schedule->calculate($receipts))->groupBy('receipt_id');
+        $withdrawals = $investor->withdrawals()->where('jenis_transaksi', 'investor')
+            ->where('jenis_penarikan', 'bunga')->whereDate('tanggal_penarikan', '<=', Carbon::today())->get();
+        $rowsByReceipt = collect($schedule->withPayments($receipts, $withdrawals))->groupBy('receipt_id');
         $deposits = $receipts->groupBy(fn ($receipt): string => $receipt->investment_group_id
             ? 'group:'.$receipt->investment_group_id : 'receipt:'.$receipt->id)
             ->map(function ($members) use ($rowsByReceipt): array {
